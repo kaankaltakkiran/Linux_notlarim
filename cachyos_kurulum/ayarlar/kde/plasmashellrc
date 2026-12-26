@@ -1,0 +1,20 @@
+[General]
+Number of Actions=0
+
+[PlasmaViews][Panel 116]
+floating=1
+panelLengthMode=1
+panelVisibility=1
+shell=org.kde.plasma.desktop
+
+[PlasmaViews][Panel 116][Defaults]
+thickness=56
+
+[PlasmaViews][Panel 140]
+floating=1
+shell=org.kde.plasma.desktop
+
+[PlasmaViews][Panel 140][Defaults]
+thickness=52
+
+[Updates]

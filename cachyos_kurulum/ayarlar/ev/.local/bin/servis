@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Geliştirme servislerini yönetir: docker, mariadb, rabbitmq
+# servis ac [ad...] | servis kapat [ad...] | servis durum     (ad yoksa hepsi)
+set -u
+HEPSI=(docker mariadb rabbitmq)
+kullanim() { echo "Kullanım: servis ac|kapat|durum [docker] [mariadb] [rabbitmq]   (ad yoksa hepsi)"; }
+
+islem=${1:-durum}; [ $# -gt 0 ] && shift
+secim=()
+for ad in "$@"; do
+  case $ad in
+    docker|mariadb|rabbitmq) secim+=("$ad") ;;
+    mysql) secim+=(mariadb) ;;
+    *) echo "Bilinmeyen servis: $ad" >&2; kullanim >&2; exit 2 ;;
+  esac
+done
+[ ${#secim[@]} -eq 0 ] && secim=("${HEPSI[@]}")
+
+durum() { for s in "${secim[@]}"; do printf '%-10s %s\n' "$s" "$(systemctl is-active "$s.service")"; done; }
+
+liste=()
+case $islem in
+  ac)    for s in "${secim[@]}"; do systemctl is-active -q "$s.service" || liste+=("$s.service"); done; eylem=start ;;
+  kapat)
+    for s in "${secim[@]}"; do
+      birimler=("$s.service")
+      # Soket açık kalırsa herhangi bir docker komutu Docker'ı geri başlatır.
+      [ "$s" = docker ] && birimler=(docker.socket docker.service containerd.service)
+      for b in "${birimler[@]}"; do systemctl is-active -q "$b" && liste+=("$b"); done
+    done; eylem=stop ;;
+  durum) durum; exit 0 ;;
+  -h|--help|yardim) kullanim; exit 0 ;;
+  *) kullanim >&2; exit 2 ;;
+esac
+kod=0
+# Zaten istenen durumdaysa şifre sorulmaz.
+[ ${#liste[@]} -gt 0 ] && { systemctl "$eylem" "${liste[@]}"; kod=$?; }
+durum
+exit $kod

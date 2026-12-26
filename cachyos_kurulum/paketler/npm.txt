@@ -1,0 +1,5 @@
+@google/gemini-cli
+@openai/codex
+hyperframes
+rea-agents
+three

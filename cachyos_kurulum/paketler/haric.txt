@@ -1,0 +1,48 @@
+# Kurulum listelerine GİRMEYECEK paketler. yedekle.sh bu dosyayı okur.
+# Sonu * olan satır, o adla başlayan her paketi kapsar.
+
+# Donanım ve önyükleme: yeni makineye göre CachyOS (chwd) seçer
+linux-cachyos*
+linux-firmware
+intel-*
+nvidia-*
+lib32-nvidia-utils
+lib32-opencl-nvidia
+opencl-nvidia
+libva-nvidia-driver
+vulkan-intel
+lib32-vulkan-intel
+egl-wayland
+chwd
+mkinitcpio
+grub
+grub-*
+cachyos-grub-theme
+os-prober
+efibootmgr
+efitools
+
+# Sistemin temeli: CachyOS kurulumunda hazır gelir, değiştirmek riskli
+base
+iptables
+sddm
+sddm-kcm
+netctl
+cachyos-keyring
+cachyos-mirrorlist
+cachyos-v3-mirrorlist
+cachyos-v4-mirrorlist
+chaotic-keyring
+chaotic-mirrorlist
+
+# Yalnız sanal makine içinde işe yarar
+open-vm-tools
+spice-vdagent
+
+# Artık hiçbir depoda yok, elle kurulur (README'ye bak)
+windsurf-bin
+hopper
+cnrdrvcups-ufr2lt
+
+# npm: git bağımlılığı yüzünden yeni npm kurmuyor; gizli ayarları olmadan da çalışmaz
+clawdbot

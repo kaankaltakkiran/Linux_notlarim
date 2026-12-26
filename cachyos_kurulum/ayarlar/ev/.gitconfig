@@ -1,0 +1,11 @@
+[user]
+	email = durdu.kaan.kaltakkiran@gmail.com
+	name = Kaan Kaltakkıran
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://dev.azure.com"]
+	helper = store --file=__HOME__/.config/git/azdo-credentials

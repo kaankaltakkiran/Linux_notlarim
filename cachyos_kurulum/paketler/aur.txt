@@ -1,0 +1,13 @@
+antigravity-ide
+arduino-ide-bin
+bitwarden-bin
+brave-origin-nightly-bin
+curseforge
+docker-desktop
+github-desktop-bin
+handy-bin
+kiro-ide
+outlook-for-linux-bin
+rustdesk-bin
+whatsapp-linux-desktop-bin
+youtubemusic

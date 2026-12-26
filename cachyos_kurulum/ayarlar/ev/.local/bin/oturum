@@ -1,0 +1,414 @@
+#!/usr/bin/python3
+"""Tüm klasörlerdeki Claude Code oturumlarını (ve içe aktarılan claude.ai sohbetlerini) bulur.
+
+  oturum [arama]            Seçme ekranı (fish'te yalın `claude` da bunu açar)
+  oturum son [adet]         Son oturumların kısa listesi
+  oturum <sıra>             Son listedeki sıradaki oturuma devam et (ör. oturum 2)
+  oturum chat-ekle <dosya>  claude.ai veri dışa aktarımını (zip ya da conversations.json) ekle
+"""
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import zipfile
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "oturum/dizin.json"
+CHATS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "oturum/sohbetler.json"
+LIST = Path(os.environ.get("XDG_RUNTIME_DIR") or CACHE.parent) / f"oturum-son-{os.getsid(0)}.json"
+VERSION = 2
+TEXT_LIMIT = 20_000
+FOLD = str.maketrans("ıİşŞğĞüÜöÖçÇ", "iIsSgGuUoOcC")
+DIM, BOLD, CYAN, GREEN, YELLOW, MAGENTA, OFF = (
+    f"\033[{c}m" for c in ("2", "1", "36", "32", "33", "35", "0"))
+
+RECENTS = "https://claude.ai/recents"
+ORANGE = "\033[38;2;217;119;87m"
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    """Atomik yazar; içerik özel olduğundan dosya yalnız kullanıcıya açık (0600)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def clean(text):
+    # Kontrol karakterleri (ESC dahil) terminali bozmasın.
+    return re.sub(r"[\x00-\x20\x7f-\x9f]+", " ", text).strip()
+
+
+def epoch(stamp):
+    try:
+        return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return 0
+
+
+def message_text(d):
+    content = (d.get("message") or {}).get("content")
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return ""
+        content = "\n".join(b.get("text", "") for b in content
+                            if isinstance(b, dict) and b.get("type") == "text")
+    return content.strip() if isinstance(content, str) else ""
+
+
+def prompt_text(d):
+    """Kullanıcının gerçekten yazdığı metin; araç çıktısı ve sistem iletisi için ''."""
+    if (d.get("isMeta") or d.get("isSidechain") or d.get("isCompactSummary")
+            or d.get("promptSource") == "system"):
+        return ""
+    text = re.sub(r"<browser_instruction>.*?</browser_instruction>", "", message_text(d), flags=re.S)
+    text = re.sub(r"</?pasted_content[^>]*>", "", text).strip()
+    if text.startswith(("<command-", "<local-command", "<task-notification", "<bash-",
+                        "<system-reminder", "[Request interrupted")):
+        return ""
+    return text
+
+
+def scan_file(path, stat, old):
+    """Dosyayı kaldığı yerden okur: kayıtlar sona eklendiği için eskisi yeniden okunmaz."""
+    if old and old["pos"] <= stat.st_size:
+        e = old
+    else:
+        e = {"pos": 0, "title": "", "custom": "", "cwd": "", "last": 0, "count": 0, "prompts": [], "final": ""}
+    size = sum(map(len, e["prompts"]))
+    with open(path, "rb") as f:
+        f.seek(e["pos"])
+        for line in f:
+            if not line.endswith(b"\n"):
+                break  # yarım yazılmış satır, sonraki taramada okunur
+            e["pos"] += len(line)
+            head = line if len(line) < 4000 else line[:2000] + line[-2000:]
+            if not any(k in head for k in (b'"type":"user"', b'"type":"assistant"',
+                                           b'"aiTitle"', b'"customTitle"')):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            kind = d.get("type")
+            if kind == "ai-title":
+                e["title"] = clean(d.get("aiTitle") or "")
+            elif kind == "custom-title":
+                e["custom"] = clean(d.get("customTitle") or "")
+            elif kind in ("user", "assistant"):
+                e["cwd"] = e["cwd"] or d.get("cwd") or ""
+                e["last"] = max(e["last"], epoch(d.get("timestamp")))
+                if kind == "user" and (text := clean(prompt_text(d))):
+                    e["count"] += 1
+                    e["final"] = text[:300]
+                    if size < TEXT_LIMIT:
+                        e["prompts"].append(text[:1000])
+                        size += len(e["prompts"][-1])
+    e["mtime"], e["size"] = stat.st_mtime, stat.st_size
+    return e
+
+
+def live_ids():
+    ids = set()
+    for p in (CLAUDE / "sessions").glob("*.json"):
+        d = load(p, {})
+        if d.get("sessionId") and Path(f"/proc/{d.get('pid')}").exists():
+            ids.add(d["sessionId"])
+    return ids
+
+
+def sessions(with_chats=True):
+    stored = load(CACHE, {})
+    old = stored.get("files", {}) if stored.get("v") == VERSION else {}
+    new, dirty, rows, live = {}, False, [], live_ids()
+    for path in (CLAUDE / "projects").glob("*/*.jsonl"):
+        try:
+            stat = path.stat()
+            e = old.get(str(path))
+            if not e or (e["mtime"], e["size"]) != (stat.st_mtime, stat.st_size):
+                e, dirty = scan_file(path, stat, e), True
+        except OSError:
+            continue
+        new[str(path)] = e
+        if not e["count"]:
+            continue  # hiç mesaj yazılmamış
+        rows.append({**e, "id": path.stem, "path": str(path), "kind": "code",
+                     "title": e["custom"] or e["title"] or e["prompts"][0][:80],
+                     "live": path.stem in live, "last": e["last"] or stat.st_mtime})
+    if dirty or new.keys() != old.keys():
+        save(CACHE, {"v": VERSION, "files": new})
+    if with_chats:
+        rows += load(CHATS, {}).values()
+    return sorted(rows, key=lambda r: r["last"], reverse=True)
+
+
+def ago(stamp):
+    m = max(0, int((time.time() - stamp) / 60))
+    if m < 1:
+        return "şimdi"
+    if m < 60:
+        return f"{m} dk"
+    if m < 24 * 60:
+        return f"{m // 60} sa"
+    if m < 60 * 24 * 60:
+        return f"{m // 1440} gün"
+    return f"{m // 43200} ay"
+
+
+def folder(r):
+    if r["kind"] == "chat":
+        return "claude.ai"
+    p = Path(r["cwd"])
+    return "~" if p == HOME else p.name or "/"
+
+
+def cut(text, width):
+    return (text[:width - 1] + "…" if len(text) > width else text).ljust(width)
+
+
+def card(r):
+    """İki satırlık kart. İkinci satırın ekran dışında kalan devamı yalnız arama içindir."""
+    chat = r["kind"] == "chat"
+    icon = f"{GREEN}●{OFF}" if r.get("live") else f"{MAGENTA}◆{OFF}" if chat else f"{DIM}○{OFF}"
+    when = ago(r["last"])
+    when += "" if when == "şimdi" else " önce"
+    hidden = " · ".join([r["final"], *r["prompts"]])
+    full = f"{r['title']} {r.get('cwd', '')} {hidden}"
+    return (f"{icon} {BOLD}{r['title']}{OFF}\n"
+            f"  {MAGENTA if chat else CYAN}{folder(r)}{OFF} {DIM}·{OFF} {YELLOW}{when}{OFF} {DIM}·{OFF} "
+            f"{DIM}{cut(r['final'], 250)} {full} {full.translate(FOLD)}{OFF}")
+
+
+def new_session():
+    os.execvp("claude", ["claude"])
+
+
+def open_url(url):
+    print(f"Tarayıcıda açılıyor: {url}")
+    subprocess.Popen(["xdg-open", url], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def resume(r):
+    if r["kind"] == "chat":
+        open_url(f"https://claude.ai/chat/{r['id']}")
+        return
+    if not os.path.isdir(r["cwd"]):
+        sys.exit(f"Bu oturumun klasörü artık yok: {r['cwd']}\n"
+                 f"Klasörü yeniden oluşturursan devam edebilirsin: mkdir -p {shlex.quote(r['cwd'])}")
+    if r["live"]:
+        try:
+            answer = input("Bu oturum başka bir terminalde açık. Yine de burada açılsın mı? [e/H] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("e", "evet"):
+            return
+    print(f"{DIM}{r['cwd']} · {r['title']}{OFF}", flush=True)
+    os.chdir(r["cwd"])
+    os.environ["PWD"] = r["cwd"]
+    os.execvp("claude", ["claude", "--resume", r["id"]])
+
+
+def pick(query):
+    if not shutil.which("fzf"):
+        sys.exit("fzf kurulu değil: sudo pacman -S fzf")
+    rows = sessions()
+    here = str(Path.cwd()).replace(str(HOME), "~", 1)
+    items = [f"yeni\t{ORANGE}✚{OFF} {BOLD}Yeni oturum{OFF}\n  {DIM}{clean(here)} klasöründe başlat{OFF}"]
+    items.append(f"sohbet\t{MAGENTA}◆{OFF} {BOLD}claude.ai sohbetlerim{OFF}\n"
+                 f"  {DIM}Güncel listeyi tarayıcıda aç · uygulama app chat{OFF}")
+    items += [f"{r['id']}\t{card(r)}" for r in rows]
+    me = shlex.quote(os.path.realpath(__file__))
+    result = subprocess.run(
+        ["fzf", "--read0", "--ansi", "--exact", "--no-sort", "--no-hscroll", "--cycle",
+         "--delimiter=\t", "--with-nth=2..", "--accept-nth=1", f"--query={query}",
+         "--layout=reverse", "--style=full", "--gap", "--gap-line= ", "--gutter= ", "--highlight-line", "--info=inline-right",
+         "--border=rounded", "--border-label= ✻ Claude ", "--padding=0,1",
+         "--input-label= Ara ", "--prompt=❯ ", "--ghost=başlık, klasör ya da yazdığın bir kelime",
+         "--list-label= Oturumlar ", "--preview-label= Önizleme ",
+         "--pointer=▌", "--ellipsis=…", "--scrollbar=┃",
+         "--footer=Enter aç   Ctrl-O claude.ai   Ctrl-D/U kaydır   Ctrl-P önizleme   Esc çık",
+         "--footer-border=none",
+         "--color=dark,border:#6b6560,label:#d97757:bold,input-border:#d97757,input-label:#d97757,"
+         "list-border:#6b6560,preview-border:#6b6560,prompt:#d97757,pointer:#d97757,"
+         "bg+:#3a3532,fg+:regular,hl:#e8a87c:underline,hl+:#e8a87c:underline,footer:#a39c94,info:#a39c94,"
+         "gutter:-1,scrollbar:#d97757",
+         f"--preview={me} _onizle {{1}}",
+         "--preview-window=right,48%,wrap,<38(down,40%,wrap)",
+         "--bind=ctrl-o:become(echo sohbet),ctrl-p:toggle-preview,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up"],
+        input="\0".join(items), text=True, stdout=subprocess.PIPE,
+        env={**os.environ, "SHELL": "/bin/sh", "FZF_DEFAULT_OPTS": "", "FZF_DEFAULT_OPTS_FILE": ""})
+    chosen = result.stdout.strip()
+    if result.returncode == 0 and chosen == "yeni":
+        new_session()
+    elif result.returncode == 0 and chosen == "sohbet":
+        open_url(RECENTS)
+    elif result.returncode == 0 and chosen:
+        resume(next(r for r in rows if r["id"] == chosen))
+    elif result.returncode not in (0, 1, 130):
+        sys.exit(result.returncode)
+
+
+def last_messages(path, limit=8):
+    out = []
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        f.seek(max(0, size - 3_000_000))
+        if size > 3_000_000:
+            f.readline()
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("isSidechain") or d.get("type") not in ("user", "assistant"):
+                continue
+            me = d["type"] == "user"
+            if text := prompt_text(d) if me else message_text(d):
+                out.append((me, text))
+    return out[-limit:]
+
+
+def preview(sid):
+    if sid == "sohbet":
+        print(f"{BOLD}claude.ai sohbetlerim{OFF}\n{CYAN}{RECENTS}{OFF}\n\n"
+              "Uygulamada ve sitede yazdığın sohbetler Anthropic'in sunucusunda durur.\n"
+              "Enter ile güncel listeyi tarayıcıda açar, orada arayabilirsin.\n\n"
+              f"{DIM}Aradığını burada bulamazsan her an Ctrl-O ile de açılır.{OFF}")
+        return
+    if sid == "yeni":
+        print(f"{BOLD}Yeni oturum{OFF}\n{CYAN}{Path.cwd()}{OFF}\n\n"
+              "Enter ile bu klasörde boş bir Claude açılır.\n\n"
+              "Eski bir işe dönmek için ↓ ile gez\nya da hatırladığın bir kelimeyi yaz.\n\n"
+              f"{GREEN}●{OFF} şu an açık   {DIM}○{OFF} kapalı   {MAGENTA}◆{OFF} claude.ai")
+        return
+    cached = load(CACHE, {}).get("files", {})
+    r = next(({**e, "id": sid, "path": p, "kind": "code"} for p, e in cached.items()
+              if Path(p).stem == sid), None) or load(CHATS, {}).get(sid)
+    if not r:
+        return
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS", 80))
+    title = r.get("custom") or r["title"] or r["prompts"][0][:80]
+    when = dt.datetime.fromtimestamp(r["last"]).strftime("%d.%m.%Y %H:%M")
+    print(f"{BOLD}{title}{OFF}\n{CYAN}{r.get('cwd') or 'claude.ai'}{OFF}\n{DIM}{when} · {r['count']} mesajın{OFF}")
+    if r["prompts"]:
+        print(f"\n{YELLOW}── İlk mesajın ──{OFF}\n{textwrap.fill(r['prompts'][0][:400], width)}")
+    messages = r["tail"] if r["kind"] == "chat" else last_messages(r["path"])
+    print(f"\n{YELLOW}── Son konuşma ──{OFF}")
+    for me, text in messages:
+        text = clean(text)
+        text = text[:500] + ("…" if len(text) > 500 else "")
+        print(f"{GREEN + 'Sen' if me else MAGENTA + 'Claude'}:{OFF}\n{textwrap.fill(text, width)}\n")
+
+
+def recent(count):
+    rows = sessions(with_chats=False)[:count]
+    if not rows:
+        return
+    width = shutil.get_terminal_size().columns
+    print(f"{BOLD}Son Claude oturumları{OFF}")
+    for i, r in enumerate(rows, 1):
+        mark = f"{GREEN}●{OFF}" if r["live"] else " "
+        print(f" {YELLOW}{i:>2}{OFF} {mark} {DIM}{ago(r['last']):>6}{OFF}  "
+              f"{CYAN}{cut(folder(r), 18)}{OFF} {cut(r['title'], 34)} "
+              f"{DIM}{cut(r['final'], max(1, width - 71)).rstrip()}{OFF}")
+    print(f"{DIM}oturum: hepsinde ara · oturum 2: ikinciye devam et{OFF}")
+    save(LIST, [r["id"] for r in rows])
+
+
+def resume_number(n):
+    rows = sessions(with_chats=False)
+    ids = load(LIST, None) or [r["id"] for r in rows]
+    if not 1 <= n <= len(ids):
+        sys.exit(f"Listede {n}. sıra yok (1-{len(ids)}).")
+    r = next((r for r in rows if r["id"] == ids[n - 1]), None)
+    if not r:
+        sys.exit("Bu oturumun kaydı artık yok. Listeyi yenile: oturum son")
+    resume(r)
+
+
+def import_chats(args):
+    if not args:
+        sys.exit("claude.ai → Settings → Privacy → Export data. E-postayla gelen zip'i indir, sonra:\n"
+                 "  oturum chat-ekle ~/Downloads/<dosya>.zip")
+    path = Path(args[0]).expanduser()
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as z:
+                name = next((n for n in z.namelist() if n.split("/")[-1] == "conversations.json"), None)
+                if not name:
+                    sys.exit("Zip içinde conversations.json yok.")
+                data = json.loads(z.read(name))
+        else:
+            data = json.loads(path.read_bytes())
+    except (OSError, ValueError) as err:
+        sys.exit(f"Dosya okunamadı: {err}")
+    if not isinstance(data, list):
+        sys.exit("Beklenmeyen biçim: conversations.json bir liste olmalı.")
+    chats, added = load(CHATS, {}), 0
+    for c in data:
+        if not isinstance(c, dict) or not re.fullmatch(r"[0-9a-fA-F-]{36}", str(c.get("uuid"))):
+            continue
+        messages = []
+        for m in c.get("chat_messages") or []:
+            text = m.get("text") or "\n".join(
+                b.get("text") or "" for b in m.get("content") or [] if b.get("type") == "text")
+            if text.strip():
+                messages.append((m.get("sender") == "human", text.strip()))
+        mine = [clean(t)[:1000] for me, t in messages if me]
+        if not mine:
+            continue
+        chats[c["uuid"]] = {
+            "id": c["uuid"], "kind": "chat", "title": clean(c.get("name") or "") or mine[0][:80],
+            "last": epoch(c.get("updated_at") or c.get("created_at")), "count": len(mine),
+            "prompts": mine[:20], "final": mine[-1][:300], "tail": [(me, t[:600]) for me, t in messages[-8:]]}
+        added += 1
+    if not added:
+        sys.exit("Dosyada sohbet bulunamadı; bir şey değiştirilmedi.")
+    save(CHATS, chats)
+    print(f"{added} sohbet eklendi ya da güncellendi, toplam {len(chats)}.")
+
+
+def main():
+    args = sys.argv[1:]
+    match args:
+        case ["-h" | "--help" | "yardim"]:
+            print(__doc__.strip())
+        case ["_onizle", sid]:
+            preview(sid)
+        case ["son"]:
+            recent(10)
+        case ["son", n] if n.isdecimal():
+            recent(int(n))
+        case ["chat-ekle", *rest]:
+            import_chats(rest)
+        case [n] if n.isdecimal() and int(n) < 100:
+            resume_number(int(n))
+        case _:
+            pick(" ".join(args))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(0)

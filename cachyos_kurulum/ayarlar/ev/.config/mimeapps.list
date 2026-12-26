@@ -1,0 +1,16 @@
+
+[Default Applications]
+x-scheme-handler/http=google-chrome.desktop
+x-scheme-handler/https=google-chrome.desktop
+text/html=google-chrome.desktop
+x-scheme-handler/postman=Postman.desktop
+x-scheme-handler/io.element.desktop=io.element.Element.desktop
+x-scheme-handler/element=io.element.Element.desktop
+x-scheme-handler/curseforge=curseforge.desktop
+x-scheme-handler/bitwarden=bitwarden.desktop
+x-scheme-handler/antigravity=antigravity.desktop
+x-scheme-handler/claude-cli=claude-code-url-handler.desktop
+[Added Associations]
+x-scheme-handler/bitwarden=bitwarden.desktop;Bitwarden.desktop;
+x-scheme-handler/io.element.desktop=io.element.Element.desktop;Element.desktop;
+x-scheme-handler/element=io.element.Element.desktop;Element.desktop;
